@@ -1,0 +1,420 @@
+#!/bin/bash
+# vm-spice-autoresize: keep an X11 VM guest at the size of its SPICE viewer window
+# (virt-manager, virt-viewer/remote-viewer, GNOME Boxes).
+#
+# Why it is needed: when the viewer window changes size, QEMU puts the new size
+# into the virtual monitor's EDID as its preferred mode and the guest kernel
+# emits a DRM "change" uevent. Xorg re-reads the mode list but does not switch
+# modes, and XFCE (<= 4.20), MATE (<= 1.28), LXQt and LXDE never do it either.
+# This helper does that one step: after each uevent it runs
+#     xrandr --output Virtual-N --auto
+# for every Virtual-* output whose preferred size (the host's request) changed
+# and differs from the current size. A resolution chosen by hand is kept until
+# the host asks for a new size. Runs as the desktop user, without root.
+#
+# Needs: an X11 session; a virtio-gpu or QXL display; spice-vdagent installed and
+# running in the guest; "Auto resize VM with window" enabled in the viewer;
+# bash >= 4.4, xrandr, udevadm, flock.
+#
+# Usage:  vm-spice-autoresize             run in the background (XDG autostart does this)
+#         vm-spice-autoresize --once      switch to the window size now, then exit
+#         vm-spice-autoresize --dry-run   show what would change, change nothing
+#         vm-spice-autoresize --status    short diagnostic report
+# Pause:  touch ~/.config/vm-spice-autoresize.disable   (delete the file to resume)
+# Log:    journalctl -t vm-spice-autoresize
+
+set -u
+
+VERSION=1.2.0
+TAG=vm-spice-autoresize
+QUIET=${VM_SPICE_AUTORESIZE_QUIET:-0.7}   # seconds without new uevents before applying
+CHECK=${VM_SPICE_AUTORESIZE_CHECK:-30}    # seconds between idle checks
+XR_TIMEOUT=${VM_SPICE_AUTORESIZE_XR_TIMEOUT:-10}   # seconds before an xrandr call is given up
+SYSFS=${VM_SPICE_AUTORESIZE_SYSFS:-/sys}            # overridable for tests
+XSOCKDIR=${VM_SPICE_AUTORESIZE_XSOCKDIR:-/tmp/.X11-unix}
+VDAGENT=${VM_SPICE_AUTORESIZE_VDAGENT:-spice-vdagent}   # the SPICE guest agent (session part)
+PAUSE_FILE=${XDG_CONFIG_HOME:-${HOME:-}/.config}/$TAG.disable
+MAX_RESTARTS=${VM_SPICE_AUTORESIZE_MAX_RESTARTS:-5}   # udevadm exits in a row before giving up
+MAX_TRIES=3                         # failed attempts per requested size
+
+# in_range VALUE MIN MAX: a decimal number within [MIN, MAX]?
+in_range() {
+    [[ $1 =~ ^[0-9]{1,6}([.][0-9]{1,6})?$ ]] &&
+        awk -v v="$1" -v a="$2" -v b="$3" 'BEGIN { exit !(v >= a && v <= b) }'
+}
+in_range "$QUIET" 0.1 10 || QUIET=0.7
+in_range "$CHECK" 1 3600 || CHECK=30
+in_range "$XR_TIMEOUT" 1 60 || XR_TIMEOUT=10
+[[ $MAX_RESTARTS =~ ^[1-9][0-9]?$ ]] || MAX_RESTARTS=5
+# How long a new instance waits for an older one: the previous login's helper
+# exits at its next idle check.
+LOCK_WAIT=${VM_SPICE_AUTORESIZE_LOCK_WAIT:-}
+[[ $LOCK_WAIT =~ ^[0-9]{1,5}$ ]] || LOCK_WAIT=$(( 10#${CHECK%.*} + 15 ))
+
+declare -gA SEEN=()     # output -> preferred size already handled
+declare -gA TRIES=()    # "output:size" -> failed attempts
+XSERVER_ID=             # identity of the X server's socket at start
+
+# Children never get fd 3 (udev pipe) or fd 9 (lock), so nothing outlives the
+# helper while holding its lock.
+log() {
+    command -v logger >/dev/null 2>&1 && logger -t "$TAG" -- "$*" 3<&- 9>&- 2>/dev/null
+    [ -t 2 ] && printf '%s: %s\n' "$TAG" "$*" >&2
+    return 0
+}
+
+# xrandr with a time limit, so a stuck X server cannot hang the helper.
+# Exit status 124 (or 137 after SIGKILL) means the time ran out.
+xr() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$XR_TIMEOUT" xrandr "$@" 3<&- 9>&-
+    else
+        xrandr "$@" 3<&- 9>&-
+    fi
+}
+
+# Shared awk code. For every connected Virtual-N output it collects:
+#   pref[o]  size of the preferred ("+") mode: the size the host asked for;
+#   cur[o]   current size from the "*" mode line;
+#   geo[o]   current size from the WxH+X+Y geometry in the header line (W/H
+#            swapped for left/right rotation). Needed because the running mode
+#            disappears from the output's list when the host replaces the EDID
+#            mode it came from. Empty when the output is disabled.
+AWK_COLLECT='
+    /^[^ \t]/ {
+        out = ($2 == "connected" && $1 ~ /^Virtual-[0-9]+$/) ? $1 : ""
+        if (out != "") {
+            order[++n] = out; cur[out] = ""; pref[out] = ""; geo[out] = ""
+            for (i = 3; i <= NF; i++)
+                if ($i ~ /^[0-9]+x[0-9]+[+]-?[0-9]+[+]-?[0-9]+$/) {
+                    split($i, g, /[x+]/)
+                    geo[out] = ($(i + 1) == "left" || $(i + 1) == "right") ? g[2] "x" g[1] : g[1] "x" g[2]
+                    break
+                }
+        }
+        next
+    }
+    out != "" && match($1, /^[0-9]+x[0-9]+/) {
+        wh = substr($1, RSTART, RLENGTH)
+        if (pref[out] == "" && index($0, "+")) pref[out] = wh
+        if (cur[out] == "" && index($0, "*")) cur[out] = wh
+    }
+'
+
+# stdin: `xrandr` output. stdout: "OUTPUT CURRENT PREFERRED" for every connected,
+# enabled Virtual-N output whose current size differs from its preferred size.
+parse() {
+    awk "$AWK_COLLECT"'
+        END {
+            for (i = 1; i <= n; i++) {
+                o = order[i]
+                c = (cur[o] != "") ? cur[o] : geo[o]
+                if (pref[o] != "" && c != "" && c != pref[o])
+                    print o, c, pref[o]
+            }
+        }'
+}
+
+# stdin: `xrandr` output. stdout: "OUTPUT PREFERRED" for every connected Virtual-N output.
+prefs_of() {
+    awk "$AWK_COLLECT"'
+        END { for (i = 1; i <= n; i++) print order[i], pref[order[i]] }'
+}
+
+# remember XRANDR_OUTPUT FAILED_OUTPUTS: record every output's preferred size as
+# handled, except outputs whose switch failed and will be retried.
+remember() {
+    local out pref
+    while read -r out pref; do
+        [ -n "$out" ] || continue
+        case " $2 " in *" $out "*) continue ;; esac
+        SEEN[$out]=$pref
+    done <<<"$(prefs_of <<<"$1")"
+}
+
+# apply MODE
+#   start  every output whose size differs from its preferred size (at start)
+#   force  the same, ignoring the pause file (--once)
+#   new    only outputs whose preferred size changed since the helper last saw
+#          it, i.e. a new request from the host; a size chosen by hand is kept
+apply() {
+    local mode=$1 state out cur pref err tries failed=
+    # Plain `xrandr` (not --current) makes the X server re-probe its outputs, so
+    # the mode list is fresh even if Xorg has not handled the uevent yet.
+    state=$(xr 2>/dev/null) || return 0
+    if [ "$mode" != force ] && [ -e "$PAUSE_FILE" ]; then
+        # Paused at start: remember the sizes, so that resuming applies only
+        # requests made during the pause.
+        [ "$mode" = start ] && remember "$state" ""
+        return 0
+    fi
+    while read -r out cur pref; do
+        [[ $out =~ ^Virtual-[0-9]+$ && $pref =~ ^[0-9]+x[0-9]+$ ]] || continue
+        if [ "$mode" = new ] && [ "${SEEN[$out]:-}" = "$pref" ]; then
+            continue
+        fi
+        if err=$(xr --output "$out" --auto 2>&1); then
+            log "$out: $cur -> $pref"
+            unset "TRIES[$out:$pref]"
+        else
+            tries=$(( ${TRIES[$out:$pref]:-0} + 1 ))
+            TRIES[$out:$pref]=$tries
+            log "$out: 'xrandr --output $out --auto' failed ($cur -> $pref, attempt $tries of $MAX_TRIES): ${err:-no message}"
+            (( tries < MAX_TRIES )) && failed="$failed $out"
+        fi
+    done <<<"$(parse <<<"$state")"
+    remember "$state" "$failed"
+}
+
+# Identity of the local X server socket for DISPLAY (empty for remote displays).
+# It changes when the display manager starts a new X server on the same number.
+x_socket_id() {
+    local n=${DISPLAY#*:}
+    n=${n%%.*}
+    case $DISPLAY in
+        :* | unix:*) ;;
+        *) return 0 ;;
+    esac
+    [[ $n =~ ^[0-9]+$ ]] || return 0
+    stat -c %i "$XSOCKDIR/X$n" 2>/dev/null
+    return 0
+}
+
+# Runs when no uevent came for CHECK seconds, and after udevadm restarts.
+# Exits when this session's X server is gone. Applies a host request the helper
+# missed, for example while this X server was on an inactive VT, where it does
+# not re-probe.
+idle_check() {
+    local state rc out pref changed=
+    state=$(xr --current 2>/dev/null)
+    rc=$?
+    if (( rc == 124 || rc == 137 )); then
+        log "X server on $DISPLAY does not answer, will retry"
+        return 0
+    fi
+    if (( rc != 0 )); then
+        log "X display $DISPLAY is gone, exiting"
+        exit 0
+    fi
+    if [ -n "$XSERVER_ID" ] && [ "$(x_socket_id)" != "$XSERVER_ID" ]; then
+        log "a new X server runs on $DISPLAY (new login), exiting"
+        exit 0
+    fi
+    [ -e "$PAUSE_FILE" ] && return 0
+    while read -r out pref; do
+        [ -n "$out" ] || continue
+        if [ "${SEEN[$out]:-}" != "$pref" ]; then
+            changed=1
+        fi
+    done <<<"$(prefs_of <<<"$state")"
+    if [ -n "$changed" ]; then
+        apply new
+    fi
+    return 0
+}
+
+virtual_gpu() {
+    compgen -G "$SYSFS/bus/virtio/drivers/virtio_gpu/virtio*" >/dev/null ||
+        compgen -G "$SYSFS/bus/pci/drivers/qxl/0000:*" >/dev/null
+}
+
+# Prints why the helper cannot work in this session; prints nothing if it can.
+unsuitable() {
+    if [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = wayland ]; then
+        echo "Wayland session: xrandr cannot change outputs here"
+        return
+    fi
+    if [ -z "${DISPLAY:-}" ]; then
+        echo "DISPLAY is not set (not inside an X11 session)"
+        return
+    fi
+    local c
+    for c in xrandr udevadm flock awk; do
+        if ! command -v "$c" >/dev/null 2>&1; then
+            echo "missing command: $c"
+            return
+        fi
+    done
+    if ! virtual_gpu; then
+        echo "no virtio-gpu or QXL display (not a QEMU/SPICE guest?)"
+        return
+    fi
+    if ! command -v "$VDAGENT" >/dev/null 2>&1; then
+        echo "spice-vdagent is not installed (install the spice-vdagent package); without it the viewer sends no window size"
+        return
+    fi
+    if ! xr --current 2>/dev/null | grep -qE '^Virtual-[0-9]+ connected'; then
+        echo "no connected Virtual-* output on DISPLAY=$DISPLAY"
+        return
+    fi
+}
+
+# One helper per X display. XDG_RUNTIME_DIR is private to the user.
+lock_path() {
+    local dir=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-${HOME:-}/.cache}} d=${DISPLAY:-none}
+    d=${d%.*}                       # ":0.0" and ":0" are the same display
+    printf '%s/%s.%s.lock\n' "$dir" "$TAG" "${d//[^A-Za-z0-9._-]/_}"
+}
+
+UPID=
+start_monitor() {
+    local l
+    exec 3< <(exec udevadm monitor --udev --subsystem-match=drm 2>/dev/null 9>&-)
+    UPID=$!
+    # udevadm prints a header ending with an empty line once it is subscribed.
+    while IFS= read -r -t 5 -u 3 l; do
+        [ -z "$l" ] && break
+    done
+}
+
+stop_monitor() {
+    if [ -n "$UPID" ]; then
+        kill "$UPID" 2>/dev/null
+        UPID=
+    fi
+    exec 3<&-
+}
+
+run() {
+    local why lock line start restarts=0
+    cd / || exit 1                  # never keep the starting directory busy
+    why=$(unsuitable)
+    if [ -n "$why" ]; then
+        log "not starting: $why"
+        exit 0
+    fi
+
+    lock=$(lock_path)
+    mkdir -p "${lock%/*}" 2>/dev/null
+    if ! exec 9>>"$lock"; then
+        log "cannot open lock file $lock"
+        exit 1
+    fi
+    if ! flock -n 9; then
+        log "another instance runs for DISPLAY=$DISPLAY, waiting up to ${LOCK_WAIT}s"
+        if ! flock -w "$LOCK_WAIT" 9; then
+            log "the other instance is still running, exiting"
+            exit 0
+        fi
+    fi
+
+    trap stop_monitor EXIT
+    trap 'log "stopped by signal"; exit 0' TERM INT HUP
+
+    XSERVER_ID=$(x_socket_id)
+    start_monitor
+    log "started (version $VERSION, pid $$, DISPLAY=$DISPLAY)"
+    apply start                     # a size request may have come before we listened
+
+    while :; do
+        if IFS= read -r -t "$CHECK" -u 3 line; then
+            case $line in
+                *" change "*) ;;
+                *) continue ;;
+            esac
+            # Dragging the window can produce several requests: wait until
+            # QUIET seconds pass without a new event (at most ~5 s), then apply.
+            start=$SECONDS
+            while IFS= read -r -t "$QUIET" -u 3 line; do
+                (( SECONDS - start >= 5 )) && break
+            done
+            apply new
+        elif (( $? > 128 )); then       # timeout: nothing happened
+            restarts=0                  # udevadm has been fine for a while
+            idle_check
+        else                            # EOF: udevadm exited
+            if (( ++restarts > MAX_RESTARTS )); then
+                log "udevadm monitor keeps exiting, giving up"
+                exit 1
+            fi
+            log "udevadm monitor exited, restarting ($restarts/$MAX_RESTARTS)"
+            stop_monitor
+            sleep 2 3<&- 9>&-
+            start_monitor
+            idle_check                  # X still there? a request missed meanwhile?
+        fi
+    done
+}
+
+dry_run() {
+    local why out cur pref any=
+    why=$(unsuitable)
+    if [ -n "$why" ]; then
+        echo "$TAG: cannot run here: $why" >&2
+        exit 1
+    fi
+    while read -r out cur pref; do
+        [ -n "$out" ] || continue
+        any=1
+        echo "$out: $cur -> $pref (would run: xrandr --output $out --auto)"
+    done <<<"$(xr 2>/dev/null | parse)"
+    [ -n "$any" ] || echo "nothing to change: every Virtual-* output already has its preferred size"
+}
+
+once() {
+    local why
+    why=$(unsuitable)
+    if [ -n "$why" ]; then
+        echo "$TAG: cannot run here: $why" >&2
+        exit 1
+    fi
+    apply force
+}
+
+status() {
+    local why lock helper=no
+    why=$(unsuitable)
+    printf '%-14s %s\n' version "$VERSION"
+    printf '%-14s %s\n' session "type=${XDG_SESSION_TYPE:-unset} desktop=${XDG_CURRENT_DESKTOP:-unset} DISPLAY=${DISPLAY:-unset}"
+    if virtual_gpu; then
+        printf '%-14s %s\n' display "virtio-gpu or QXL found"
+    else
+        printf '%-14s %s\n' display "no virtio-gpu or QXL"
+    fi
+    if [ -n "${DISPLAY:-}" ] && command -v xrandr >/dev/null 2>&1; then
+        xr 2>/dev/null | awk "$AWK_COLLECT"'
+            END {
+                for (i = 1; i <= n; i++) {
+                    o = order[i]
+                    c = (cur[o] != "") ? cur[o] : (geo[o] != "") ? geo[o] " (mode no longer listed)" : "off"
+                    printf "%-14s current %s, requested by the host %s\n", o, c,
+                        (pref[o] != "") ? pref[o] : "unknown"
+                }
+            }'
+    fi
+    if pgrep -x "$VDAGENT" >/dev/null 2>&1; then
+        printf '%-14s %s\n' spice-vdagent "running"
+    else
+        printf '%-14s %s\n' spice-vdagent "NOT running: the viewer sends no window size without it."
+        printf '%-14s %s\n' "" "Run 'sudo systemctl enable --now spice-vdagentd', then log out and back in."
+    fi
+    lock=$(lock_path)
+    if [ -e "$lock" ] && ! flock -n "$lock" true 2>/dev/null; then
+        helper=yes
+    fi
+    printf '%-14s %s\n' helper "$([ "$helper" = yes ] && echo running || echo 'not running')"
+    printf '%-14s %s\n' paused "$([ -e "$PAUSE_FILE" ] && echo "yes ($PAUSE_FILE)" || echo no)"
+    printf '%-14s %s\n' verdict "${why:-can run here}"
+}
+
+usage() {
+    sed -n '/^# Usage:/,/^# Log:/s/^# \{0,1\}//p' "$0"
+}
+
+main() {
+    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+        echo "$TAG: bash >= 4.4 is required" >&2
+        exit 1
+    fi
+    case ${1:-} in
+        "")            run ;;
+        --once)        once ;;
+        --dry-run)     dry_run ;;
+        --status)      status ;;
+        -V|--version)  echo "$TAG $VERSION" ;;
+        -h|--help)     usage ;;
+        *)             usage >&2; exit 2 ;;
+    esac
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] && main "$@"
