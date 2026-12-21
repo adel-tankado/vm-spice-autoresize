@@ -3,6 +3,8 @@
 Your Linux VM's screen follows the size of the virt-manager window, also in XFCE, MATE,
 LXQt and other X11 desktops where this does not work out of the box.
 
+https://github.com/user-attachments/assets/014fcb23-1152-4a54-925e-fb0df21bb664
+
 GNOME guests resize together with the window, while XFCE and MATE keep their old
 resolution. This small background script closes the gap: resize the window, and a second
 later the guest switches to exactly that size. It is one bash script: no root, nothing
