@@ -1,0 +1,1 @@
+# vm-spice-autoresize
