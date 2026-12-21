@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=VM SPICE auto-resize
+Comment=Follow the virt-manager/SPICE window size (X11 guests)
+Exec=vm-spice-autoresize
+Icon=video-display
+Terminal=false
+NotShowIn=GNOME;KDE;Budgie;Pantheon;
+X-GNOME-Autostart-enabled=true
